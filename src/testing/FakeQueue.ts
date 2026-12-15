@@ -48,7 +48,10 @@ export class FakeQueue implements QueueDriver {
 		if (this.#pushed.some((j) => j.id === job.id)) {
 			throw new E_BAY_DUPLICATE_JOB_ID([job.id]);
 		}
-		const dedup = job.dedup;
+		// Copied before the dedup id is taken, as the memory driver does: a
+		// refused job must not hold the id against its corrected retry.
+		const captured = snapshot(job);
+		const dedup = captured.dedup;
 		if (dedup !== undefined) {
 			const now = Date.now();
 			const held = this.#dedup.get(dedup.id);
@@ -59,11 +62,11 @@ export class FakeQueue implements QueueDriver {
 				return held.jobId;
 			}
 			this.#dedup.set(dedup.id, {
-				jobId: job.id,
+				jobId: captured.id,
 				expiresAt: dedup.ttl === undefined ? undefined : now + dedup.ttl,
 			});
 		}
-		this.#pushed.push(snapshot(job));
+		this.#pushed.push(captured);
 		return undefined;
 	}
 

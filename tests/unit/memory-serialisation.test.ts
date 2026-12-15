@@ -83,6 +83,41 @@ describe("bay > MemoryDriver serialises like Redis", () => {
 		expect(await queue.size()).toBe(0);
 	});
 
+	it("leaves the dedup id free when it refuses a dispatch", async () => {
+		const queue = new QueueManager(new MemoryDriver());
+		const handled: unknown[] = [];
+		queue.register("x", {
+			async handle(payload) {
+				handled.push(payload);
+			},
+		});
+		await expect(
+			queue.dispatch("x", { n: 1n }, { dedup: { id: "d" } }),
+		).rejects.toThrow(/BigInt/);
+
+		const id = await queue.dispatch("x", { n: 1 }, { dedup: { id: "d" } });
+
+		expect(await queue.size()).toBe(1);
+		expect(await queue.getJob(id)).not.toBeNull();
+		expect(await queue.processOne()).toBe(true);
+		expect(handled).toEqual([{ n: 1 }]);
+	});
+
+	it("keeps the dedup id held when it refuses to record a failure", async () => {
+		const driver = new MemoryDriver();
+		const queue = new QueueManager(driver);
+		const first = await queue.dispatch("x", {}, { dedup: { id: "d" } });
+		const job = await driver.pop();
+		if (job === null) throw new Error("expected a job");
+		job.payload = { n: 1n };
+
+		await expect(driver.fail(job, "boom")).rejects.toThrow(/BigInt/);
+
+		// The job was not failed: it still holds its id, as with Redis.
+		expect(await queue.dispatch("x", {}, { dedup: { id: "d" } })).toBe(first);
+		expect(await driver.failed()).toEqual([]);
+	});
+
 	it("keeps the failed list as copies too", async () => {
 		const driver = new MemoryDriver();
 		const queue = new QueueManager(driver);

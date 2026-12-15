@@ -311,6 +311,24 @@ describe("FakeQueue — agrees with the real drivers", () => {
 		expect(fake.getPushed()).toHaveLength(2);
 	});
 
+	it("leaves the dedup id free when it refuses a dispatch", async () => {
+		const fake = new FakeQueue();
+		const queue = new QueueManager(fake);
+		await expect(
+			queue.dispatch("mail", { n: 1n }, { dedup: { id: "x" } }),
+		).rejects.toThrow(/BigInt/);
+
+		const id = await queue.dispatch("mail", { n: 1 }, { dedup: { id: "x" } });
+
+		expect(fake.getPushed().map((job) => job.id)).toEqual([id]);
+		fake.assertPushed("mail", {
+			payloadMatches: (payload) =>
+				typeof payload === "object" &&
+				payload !== null &&
+				Reflect.get(payload, "n") === 1,
+		});
+	});
+
 	it("captures the payload as dispatched, not as later mutated", async () => {
 		const fake = new FakeQueue();
 		const queue = new QueueManager(fake);

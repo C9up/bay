@@ -74,7 +74,10 @@ export class MemoryDriver implements QueueDriver {
 	 * production does not have.
 	 */
 	async push(job: JobRecord): Promise<string | undefined> {
-		const dedup = job.dedup;
+		// Copied before the dedup id is taken: a job JSON cannot carry is
+		// refused, and a refused job must not hold the id against its retry.
+		const stored = snapshot(job);
+		const dedup = stored.dedup;
 		if (dedup !== undefined) {
 			const now = Date.now();
 			const held = this.#dedup.get(dedup.id);
@@ -85,16 +88,16 @@ export class MemoryDriver implements QueueDriver {
 				return held.jobId;
 			}
 			this.#dedup.set(dedup.id, {
-				jobId: job.id,
+				jobId: stored.id,
 				expiresAt: dedup.ttl === undefined ? undefined : now + dedup.ttl,
 			});
 		}
-		this.#store(job);
+		this.#store(stored);
 		return undefined;
 	}
 
-	#store(job: JobRecord): void {
-		const stored = snapshot(job);
+	/** Queue a JSON copy made by `snapshot`, or park it until its `runAt`. */
+	#store(stored: JobRecord): void {
 		this.#lookup.set(stored.id, { status: "pending", data: stored });
 		if (stored.runAt !== undefined && stored.runAt > Date.now()) {
 			this.#delayed.push(stored);
@@ -139,8 +142,11 @@ export class MemoryDriver implements QueueDriver {
 	async fail(job: JobRecord, error: string): Promise<void> {
 		job.error = error;
 		job.status = "failed";
+		// Copied before the dedup id is let go: a job JSON cannot carry is
+		// refused here, as Redis refuses it, while it still holds its id.
+		const failed = snapshot(job);
 		this.#release(job);
-		this.#failedJobs.push(snapshot(job));
+		this.#failedJobs.push(failed);
 		if (this.#failedJobs.length > this.#maxFailedJobs) {
 			this.#failedJobs.splice(0, this.#failedJobs.length - this.#maxFailedJobs);
 		}
@@ -214,7 +220,7 @@ export class MemoryDriver implements QueueDriver {
 	 */
 	async retry(job: JobRecord): Promise<void> {
 		job.status = "pending";
-		this.#store(job);
+		this.#store(snapshot(job));
 	}
 
 	async failed(): Promise<JobRecord[]> {
