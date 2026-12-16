@@ -16,6 +16,7 @@ import {
 	entriesUnder,
 	freshPrefix,
 	intercept,
+	type LiveRedis,
 	whereIs,
 } from "../__helpers__/redis.js";
 
@@ -38,6 +39,13 @@ const WRITES = new Set(["rpush", "evalsha"]);
 /**
  * A client whose next write after `arm()` fails — before reaching the server,
  * or after it ran there and the reply was lost.
+ *
+ * In `after` mode only a write the server RAN loses its reply. A write the
+ * server refused ran nothing — on a cold script cache the first EVALSHA
+ * answers NOSCRIPT, and the driver loads the script and sends it again — so
+ * that refusal goes through and the failure stays armed for the write that
+ * runs. Disarming on it made the retry run unarmed and the scenario never
+ * happen on a fresh server.
  */
 function flaky(
 	base: RedisClient,
@@ -50,11 +58,20 @@ function flaky(
 		},
 		client: intercept(base, async (command, run) => {
 			if (!armed || !WRITES.has(command)) return run();
-			armed = false;
 			if (mode === "after") await run();
+			armed = false;
 			throw new Error("ECONNRESET (simulated)");
 		}),
 	};
+}
+
+/**
+ * Forget every loaded script, so the armed write meets a cold cache — what a
+ * freshly started server, or another suite's SCRIPT FLUSH, gives — and its
+ * first EVALSHA answers NOSCRIPT.
+ */
+async function coldScripts(redis: LiveRedis): Promise<void> {
+	await redis.manager.connection("w0").script("FLUSH");
 }
 
 describeRedis("bay > a dropped connection never loses the job", (redis) => {
@@ -71,6 +88,7 @@ describeRedis("bay > a dropped connection never loses the job", (redis) => {
 				},
 			});
 			const id = await queue.dispatch("work", {});
+			await coldScripts(redis);
 
 			await expect(queue.processOne()).rejects.toThrow(/ECONNRESET/);
 
@@ -89,6 +107,7 @@ describeRedis("bay > a dropped connection never loses the job", (redis) => {
 				},
 			});
 			const id = await queue.dispatch("work", {}, { maxAttempts: 1 });
+			await coldScripts(redis);
 
 			await expect(queue.processOne()).rejects.toThrow(/ECONNRESET/);
 
@@ -103,6 +122,7 @@ describeRedis("bay > a dropped connection never loses the job", (redis) => {
 			queue.register("work", { async handle() {} });
 			const id = await queue.dispatch("work", {}, { delay: 20 });
 			await new Promise((resolve) => setTimeout(resolve, 40));
+			await coldScripts(redis);
 
 			arm();
 			await expect(queue.processOne()).rejects.toThrow(/ECONNRESET/);
