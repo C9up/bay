@@ -2,7 +2,7 @@
 to: config/queue.ts
 ---
 import { defineConfig, drivers } from '@c9up/bay'
-import env from '#start/env'
+import env from '#start/env.js'
 
 export default defineConfig({
   // Which adapter to run on. Memory forgets everything on restart, which is
