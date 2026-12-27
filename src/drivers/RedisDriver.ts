@@ -98,6 +98,9 @@ interface Script {
 	sha: string;
 }
 
+/** How many times one call loads its script before giving up. */
+const MAX_SCRIPT_LOADS = 5;
+
 function script(lua: string): Script {
 	return { lua, sha: createHash("sha1").update(lua).digest("hex") };
 }
@@ -631,16 +634,19 @@ export class RedisDriver implements QueueDriver {
 		keys: string[],
 		args: (string | number)[],
 	): Promise<unknown> {
-		try {
-			return await client.evalsha(sha, keys.length, ...keys, ...args);
-		} catch (err) {
-			// Only "unknown script" falls through: it means the script did not
-			// run, so loading it and running it again is safe. Every other error
-			// may have come after the script ran, and running it twice is not.
-			if (!isNoScript(err)) throw err;
+		for (let loads = 0; ; loads++) {
+			try {
+				return await client.evalsha(sha, keys.length, ...keys, ...args);
+			} catch (err) {
+				// Only "unknown script" is tried again: it means the script did not
+				// run, so loading it and running it again is safe. Every other error
+				// may have come after the script ran, and running it twice is not.
+				// More than once, because the server can forget the script again
+				// between the two calls (a restart, a SCRIPT FLUSH).
+				if (!isNoScript(err) || loads === MAX_SCRIPT_LOADS) throw err;
+			}
+			await client.script("LOAD", lua);
 		}
-		await client.script("LOAD", lua);
-		return client.evalsha(sha, keys.length, ...keys, ...args);
 	}
 
 	async push(job: JobRecord): Promise<string | undefined> {

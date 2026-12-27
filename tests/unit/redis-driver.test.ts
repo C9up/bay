@@ -170,6 +170,49 @@ describe("bay > RedisDriver > scripts by digest", () => {
 		return { client, calls, commands };
 	}
 
+	it("loads each script once however many calls use it", async () => {
+		const { client, calls } = recordingClient();
+		const driver = new RedisDriver(client);
+		for (let i = 0; i < 3; i++) await driver.size();
+		expect(calls).toEqual([
+			"evalsha",
+			"script",
+			"evalsha",
+			"evalsha",
+			"evalsha",
+		]);
+	});
+
+	function forgetful(times: number) {
+		const { client, calls } = recordingClient();
+		let left = times;
+		const forgets: RedisClient = {
+			...client,
+			evalsha: async (sha1, count, ...rest) => {
+				if (left > 0) {
+					left--;
+					calls.push("evalsha");
+					throw new Error("NOSCRIPT No matching script. Please use EVAL.");
+				}
+				// The fake knows a script only once this driver has loaded it.
+				return client.evalsha(sha1, count, ...rest);
+			},
+		};
+		return { driver: new RedisDriver(forgets), calls };
+	}
+
+	it("loads it again when the server forgets it before it runs", async () => {
+		const { driver, calls } = forgetful(3);
+		await expect(driver.size()).resolves.toBe(0);
+		expect(calls.filter((call) => call === "script")).toHaveLength(3);
+	});
+
+	it("gives up on a server that never keeps it", async () => {
+		const { driver, calls } = forgetful(Number.POSITIVE_INFINITY);
+		await expect(driver.size()).rejects.toThrow("NOSCRIPT");
+		expect(calls.filter((call) => call === "script")).toHaveLength(5);
+	});
+
 	it("loads a script the server does not know, then runs it by digest", async () => {
 		const { client, calls, commands } = recordingClient();
 		const driver = new RedisDriver(client);
@@ -357,14 +400,15 @@ describeRedis("bay > RedisDriver against a live Redis", (redis) => {
 		await driver.pop();
 		await driver.pop();
 
-		// At most one load per script — two here, the push and the acquire
-		// (another test file may load them first) — always after a digest
-		// attempt, and the digest afterwards.
+		// A load only ever follows a digest attempt, and is followed by one. How
+		// many there are depends on the other test files, which share the server
+		// and flush its scripts too: the count is pinned on a fake, above.
 		const scripted = calls.filter((c) => c === "script" || c === "evalsha");
-		expect(scripted.filter((c) => c === "script").length).toBeLessThanOrEqual(
-			2,
+		expect(scripted.filter((c) => c === "evalsha").length).toBe(
+			4 + scripted.filter((c) => c === "script").length,
 		);
 		expect(scripted[0]).toBe("evalsha");
+		expect(scripted.join(" ")).not.toContain("script script");
 		expect(scripted.at(-1)).toBe("evalsha");
 	});
 
