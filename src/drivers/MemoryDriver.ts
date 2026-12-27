@@ -12,13 +12,73 @@ import {
 } from "../QueueManager.js";
 import { snapshot } from "../record.js";
 
-function priorityOf(job: JobRecord | undefined): number {
-	return job?.priority ?? DEFAULT_PRIORITY;
+function priorityOf(job: JobRecord): number {
+	return job.priority ?? DEFAULT_PRIORITY;
+}
+
+/** Taken slots a lane may hold before it lets go of them. */
+const COMPACT_FROM = 1024;
+
+/** The waiting jobs of one priority, oldest first. */
+interface Lane {
+	readonly priority: number;
+	jobs: Array<JobRecord | undefined>;
+	/** Where the oldest job is: the slots before it were taken already. */
+	head: number;
+}
+
+/**
+ * The waiting jobs of one queue. A pop takes the oldest job of the lowest
+ * priority number without reading the others: looking through the whole queue
+ * and moving what follows made draining it quadratic.
+ */
+class PendingQueue {
+	/** Lowest priority number first. A lane left empty is dropped. */
+	#lanes: Lane[] = [];
+	#size = 0;
+
+	get size(): number {
+		return this.#size;
+	}
+
+	push(job: JobRecord): void {
+		const priority = priorityOf(job);
+		let index = 0;
+		while (index < this.#lanes.length) {
+			const lane = this.#lanes[index];
+			if (lane === undefined || lane.priority >= priority) break;
+			index++;
+		}
+		const found = this.#lanes[index];
+		if (found !== undefined && found.priority === priority) {
+			found.jobs.push(job);
+		} else {
+			this.#lanes.splice(index, 0, { priority, jobs: [job], head: 0 });
+		}
+		this.#size++;
+	}
+
+	pop(): JobRecord | undefined {
+		const lane = this.#lanes[0];
+		if (lane === undefined) return undefined;
+		const job = lane.jobs[lane.head];
+		// Let go of now: the job must not stay in memory until the lane is.
+		lane.jobs[lane.head] = undefined;
+		lane.head++;
+		this.#size--;
+		if (lane.head === lane.jobs.length) {
+			this.#lanes.shift();
+		} else if (lane.head >= COMPACT_FROM && lane.head * 2 >= lane.jobs.length) {
+			lane.jobs = lane.jobs.slice(lane.head);
+			lane.head = 0;
+		}
+		return job;
+	}
 }
 
 export class MemoryDriver implements QueueDriver {
-	/** One list per named queue, created on first use. */
-	#pending: Map<string, JobRecord[]> = new Map();
+	/** One per named queue, created on first use. */
+	#pending: Map<string, PendingQueue> = new Map();
 	/**
 	 * Jobs whose `runAt` has not arrived, oldest deadline first.
 	 *
@@ -47,24 +107,35 @@ export class MemoryDriver implements QueueDriver {
 		this.#maxFailedJobs = options?.maxFailedJobs ?? 1000;
 	}
 
-	#queue(name: string): JobRecord[] {
+	#queue(name: string): PendingQueue {
 		const existing = this.#pending.get(name);
 		if (existing !== undefined) return existing;
-		const created: JobRecord[] = [];
+		const created = new PendingQueue();
 		this.#pending.set(name, created);
 		return created;
 	}
 
 	/** Move everything whose delay has elapsed into its queue. */
 	#promoteDue(now = Date.now()): void {
-		if (this.#delayed.length === 0) return;
-		const due = this.#delayed.filter((job) => (job.runAt ?? 0) <= now);
-		if (due.length === 0) return;
-		this.#delayed = this.#delayed.filter((job) => (job.runAt ?? 0) > now);
-		for (const job of due) {
+		// Sorted by deadline: those due are the first ones.
+		const due = this.#delayedUntil(now);
+		if (due === 0) return;
+		for (const job of this.#delayed.splice(0, due)) {
 			job.runAt = undefined;
 			this.#queue(queueOf(job)).push(job);
 		}
+	}
+
+	/** How many delayed jobs have their deadline at `time` or before. */
+	#delayedUntil(time: number): number {
+		let low = 0;
+		let high = this.#delayed.length;
+		while (low < high) {
+			const middle = (low + high) >>> 1;
+			if ((this.#delayed[middle]?.runAt ?? 0) <= time) low = middle + 1;
+			else high = middle;
+		}
+		return low;
 	}
 
 	/**
@@ -100,8 +171,8 @@ export class MemoryDriver implements QueueDriver {
 	#store(stored: JobRecord): void {
 		this.#lookup.set(stored.id, { status: "pending", data: stored });
 		if (stored.runAt !== undefined && stored.runAt > Date.now()) {
-			this.#delayed.push(stored);
-			this.#delayed.sort((a, b) => (a.runAt ?? 0) - (b.runAt ?? 0));
+			// After those with the same deadline: the oldest of them goes first.
+			this.#delayed.splice(this.#delayedUntil(stored.runAt), 0, stored);
 			return;
 		}
 		this.#queue(queueOf(stored)).push(stored);
@@ -122,15 +193,9 @@ export class MemoryDriver implements QueueDriver {
 		// In the order given: naming `['critical', 'default']` is how a worker
 		// says which queue it would rather drain first.
 		// Within a queue the lowest priority number first, and the oldest of
-		// those: the first one found, since jobs are appended in order.
+		// those.
 		for (const name of queues) {
-			const jobs = this.#pending.get(name);
-			if (jobs === undefined || jobs.length === 0) continue;
-			let best = 0;
-			for (let index = 1; index < jobs.length; index++) {
-				if (priorityOf(jobs[index]) < priorityOf(jobs[best])) best = index;
-			}
-			const [next] = jobs.splice(best, 1);
+			const next = this.#pending.get(name)?.pop();
 			if (next !== undefined) {
 				this.#lookup.set(next.id, { status: "active", data: next });
 				return next;
@@ -243,6 +308,6 @@ export class MemoryDriver implements QueueDriver {
 	 */
 	async sizeOf(queue: string): Promise<number> {
 		const delayed = this.#delayed.filter((job) => queueOf(job) === queue);
-		return (this.#pending.get(queue)?.length ?? 0) + delayed.length;
+		return (this.#pending.get(queue)?.size ?? 0) + delayed.length;
 	}
 }
