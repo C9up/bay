@@ -26,8 +26,7 @@ export interface FakeQueuePredicate {
 }
 
 export type FakeQueuePredicateArg =
-	| FakeQueuePredicate
-	| ((job: JobRecord) => boolean);
+	FakeQueuePredicate | ((job: JobRecord) => boolean);
 
 export class FakeQueue implements QueueDriver {
 	#pushed: JobRecord[] = [];

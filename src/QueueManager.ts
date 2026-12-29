@@ -101,11 +101,7 @@ export interface JobRecord {
 
 /** Where a job is — upstream's `JobStatus`. */
 export type JobStatus =
-	| "pending"
-	| "active"
-	| "delayed"
-	| "completed"
-	| "failed";
+	"pending" | "active" | "delayed" | "completed" | "failed";
 
 /**
  * What `getJob` answers — upstream's adapter `JobRecord`: where the job is, the

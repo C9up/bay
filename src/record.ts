@@ -32,8 +32,7 @@ export interface Unreadable {
 }
 
 export type Parsed =
-	| { ok: true; job: JobRecord }
-	| ({ ok: false } & Unreadable);
+	{ ok: true; job: JobRecord } | ({ ok: false } & Unreadable);
 
 function stringField(obj: object, key: string): string | undefined {
 	const value: unknown = Reflect.get(obj, key);

@@ -379,8 +379,7 @@ interface Claim {
  * is not.
  */
 export type RedisClientSource =
-	| RedisClient
-	| (() => RedisClient | Promise<RedisClient>);
+	RedisClient | (() => RedisClient | Promise<RedisClient>);
 
 function checkClient(client: RedisClient): void {
 	if (
